@@ -62,27 +62,32 @@ class Mitutoyo:
 
     def answer(self):
 
-        first_character = self.ser.read().decode(
-            errors="ignore"
+        raw_answer = self.ser.read_until(
+            expected=b"\r",
+            size=128
         )
 
-        answer = ""
+        # Check for timeout or incomplete response
+        if not raw_answer.endswith(b"\r"):
+            print("Mitutoyo: timeout or incomplete response.")
+            return ""
 
-        character = ""
+        response = raw_answer.decode(
+            errors="ignore"
+        ).rstrip("\r")
 
-        while character != "\r":
+        if not response:
+            return ""
 
-            character = self.ser.read().decode(
-                errors="ignore"
-            )
-
-            if character != "\r":
-                answer += character
+        # Preserve the original protocol:
+        # first character is handled separately
+        first_character = response[0]
 
         if first_character == "9":
             print("Mitutoyo returned an error.")
+            return ""
 
-        return answer
+        return response[1:]
 
     def measurement(self):
         command = "1\r".encode()

@@ -1,4 +1,4 @@
-from scipy.optimize import curve_fit  # - oud 
+from AnalysisFunctions import fit_resonance
 import time
 import pandas as pd
 import numpy as np
@@ -9,18 +9,27 @@ from mitutoyo import Mitutoyo
 from SR830 import SR830
 import PLL
 
+#leo
+
 def calibrateAir(
     ctrlNormal: SR830,
     ctrlShear: SR830,
     freqGen: RigolDG,
     freqNormalRange: list[int | float] = [789.5, 794.5],
     freqShearRange: list[int | float] = [452.6, 457.6],
-    delay: int | float = 0.75,
+    delay: int | float = 1.0,
     denseHalfwidth=3.0,
     denseStep=0.1,
     fitMaxFev=5000,
     progress_callback=None,
-) -> tuple[list[int | float], list[int | float]]:
+    accelerometer_sensitivity=0.22,
+    rms=True,
+) -> dict:
+
+    # ========================================================
+    # 1. INITIAL RESONANCE SEARCH (PLL)
+    # ========================================================
+
     optNormal, optShear = PLL.PLL2x1D(
         ctrlNormal,
         ctrlShear,
@@ -30,120 +39,185 @@ def calibrateAir(
         delay=delay,
         points=[20, 7],
         iterations=20,
-        Kp=1 / (4*np.pi),
+        Kp=1 / (4 * np.pi),
         tolerance=(0.1 / 180) * np.pi,
         progress_callback=progress_callback,
     )
+
     print("STEP 3: PLL2x1D finished")
     print("optNormal =", optNormal)
     print("optShear =", optShear)
 
     fNormal = optNormal[0]
-    # fShear = optShear[0]
 
-    numPts = int(round((2 * denseHalfwidth) / denseStep)) + 1
+    # ========================================================
+    # 2. DEFINE DENSE FREQUENCY SWEEP
+    # ========================================================
+
+    numPts = int(
+        round((2 * denseHalfwidth) / denseStep)
+    ) + 1
+
     freqsDenseNormal = np.linspace(
-        fNormal - denseHalfwidth, fNormal + denseHalfwidth, numPts
+        fNormal - denseHalfwidth,
+        fNormal + denseHalfwidth,
+        numPts
     )
+
     ampsDenseNormal = np.empty_like(freqsDenseNormal)
     phasesDenseNormal = np.empty_like(freqsDenseNormal)
 
-    # freqsDenseShear = np.linspace(
-    #     fShear - denseHalfwidth, fShear + denseHalfwidth, numPts
-    # )
-    # ampsDenseShear = np.empty_like(freqsDenseShear)
-    # phasesDenseShear = np.empty_like(freqsDenseShear)
+    # ========================================================
+    # 3. MEASURE FREQUENCY RESPONSE
+    # ========================================================
+
     print("STEP 4: starting dense sweep")
+
     for i, f in enumerate(freqsDenseNormal):
-        print(f"STEP 4.{i}: setting frequency to {f:.3f} Hz")
+
         freqGen.set_frequency(1, f)
+
         time.sleep(delay)
-        A = ctrlNormal.readAmplitude()
-        P = ctrlNormal.readPhase()
-        print(f"READ: f={f:.3f}, A={A}, P={P}")
-        ampsDenseNormal[i] = A
-        phasesDenseNormal[i] = P
+
+        amplitude = ctrlNormal.readAmplitude()
+        phase = ctrlNormal.readPhase()
+
+        ampsDenseNormal[i] = amplitude
+        phasesDenseNormal[i] = phase
 
         if progress_callback is not None:
+
             progress_callback(
                 "dense_sweep",
                 i + 1,
                 len(freqsDenseNormal),
                 f,
-                ampsDenseNormal[i],
-                phasesDenseNormal[i],
+                amplitude,
+                phase,
             )
+
         print(
-            f"[CAL] Dense sweep: f={f:.3f} Hz, A={ampsDenseNormal[i]:.6f}, φ={phasesDenseNormal[i]:.2f}"
+            f"[CAL] Dense sweep: "
+            f"f={f:.3f} Hz, "
+            f"A={amplitude:.6f} V, "
+            f"phase={phase:.2f} deg"
         )
 
     print("STEP 5: dense sweep finished")
 
-    # for i, f in enumerate(freqsDenseShear):
-    #     freqGen.set_frequency(2, f)
-    #     time.sleep(delay)
-    #     ampsDenseShear[i] = ctrlShear.readAmplitude()
-    #     phasesDenseShear[i] = ctrlShear.readPhase()
-    #     print(
-    #         f"[CAL] Dense sweep: f={f:.3f} Hz, A={ampsDenseShear[i]:.6f}, φ={phasesDenseShear[i]:.2f}"
-    #     )
+    # ========================================================
+    # 4. PHYSICAL OSCILLATOR FIT
+    # ========================================================
 
-    # fit Lorentzian
-    ω0Normal = 2 * np.pi * fNormal
-    C0Normal = np.nanmax(ampsDenseNormal) * ω0Normal
-    gamma0Normal = ω0Normal / 10.0
+    print("STEP 6: starting physical oscillator fit")
 
-    # ω0Shear = 2 * np.pi * fShear
-    # C0Shear = np.nanmax(ampsDenseShear) * ω0Shear
-    # gamma0Shear = ω0Shear / 10.0
-
-    def A_model(f, C, gamma_sys, omega0):
-        ω = 2 * np.pi * f
-        return C / np.sqrt((omega0**2 - ω**2) ** 2 + (gamma_sys * ω) ** 2)
-    print("STEP 6: starting curve_fit")
-    poptNormal, _ = curve_fit(
-        A_model,
-        freqsDenseNormal,
-        ampsDenseNormal,
-        p0=[C0Normal, gamma0Normal, ω0Normal],
-        bounds=([0, 0, 0], [np.inf, np.inf, np.inf]),
-        nan_policy="omit",
-        maxfev=fitMaxFev,
+    fit_result = fit_resonance(
+        frequency=freqsDenseNormal,
+        voltage=ampsDenseNormal,
+        sensitivity=accelerometer_sensitivity,
+        rms=rms,
+        gamma_guess=5.0
     )
-    CNormal, gammaNormal, omega0Normal = poptNormal
-    f0Normal = omega0Normal / (2 * np.pi)
+
+    # Extract fitted physical parameters
+
+    f0Normal = fit_result["f0"]
+    CNormal = fit_result["C"]
+    gammaNormal = fit_result["gamma"]
+    QNormal = fit_result["Q"]
+
+    # ========================================================
+    # 5. PRINT RESULTS
+    # ========================================================
+
+    print("\n" + "=" * 55)
+    print("AIR CALIBRATION RESULTS - NORMAL MODE")
+    print("=" * 55)
+
     print(
-        f"[CAL] (Normal) Fit results: C={CNormal:.3e}, γ_sys={gammaNormal:.3e}, f_res={f0Normal:.6f} Hz"
+        f"Accelerometer sensitivity: "
+        f"{accelerometer_sensitivity:.3f} V/g"
     )
+
+    print(f"RMS to peak conversion: {rms}")
+
+    print(
+        f"\nArgmax frequency: "
+        f"{fit_result['peak_frequency']:.6f} Hz"
+    )
+
+    print(
+        f"Fitted natural frequency: "
+        f"{f0Normal:.6f} "
+        f"+/- {fit_result['f0_std']:.6f} Hz"
+    )
+
+    print(
+        f"Frequency difference: "
+        f"{f0Normal - fit_result['peak_frequency']:+.6f} Hz"
+    )
+
+    print(
+        f"\nDriving constant C: "
+        f"{CNormal:.6e} "
+        f"+/- {fit_result['C_std']:.6e} m/s^2"
+    )
+
+    print(
+        f"System damping gamma: "
+        f"{gammaNormal:.6f} "
+        f"+/- {fit_result['gamma_std']:.6f} s^-1"
+    )
+
+    print(f"Q-factor: {QNormal:.3f}")
+
+    print(f"Fit R-squared: {fit_result['R2']:.6f}")
+
+    print("=" * 55)
+
+    # Set frequency generator to fitted natural frequency
 
     freqGen.set_frequency(1, round(f0Normal, 6))
 
-    # poptShear, _ = curve_fit(
-    #     A_model,
-    #     freqsDenseShear,
-    #     ampsDenseShear,
-    #     p0=[C0Shear, gamma0Shear, ω0Shear],
-    #     bounds=([0, 0, 0], [np.inf, np.inf, np.inf]),
-    #     nan_policy="omit",
-    #     maxfev=fitMaxFev,
-    # )
-    # CShear, gammaShear, omega0Shear = poptShear
-    # f0Shear = omega0Shear / (2 * np.pi)
-    # print(
-    #     f"[CAL] (Shear) Fit results: C={CShear:.3e}, γ_sys={gammaShear:.3e}, f_res={f0Shear:.6f} Hz"
-    # )
-
-    # ctrlShear.setFrequency(round(f0Shear, 6))
+    # ========================================================
+    # 6. RETURN RESULTS
+    # ========================================================
 
     return {
+
+        # Original keys for GUI compatibility
+
         "f0": f0Normal,
         "C": CNormal,
         "gamma": gammaNormal,
         "frequencies": freqsDenseNormal,
         "amplitudes": ampsDenseNormal,
         "phases": phasesDenseNormal,
-    }
 
+        # Additional physical results
+
+        "omega0": fit_result["omega0"],
+        "Q": QNormal,
+        "R2": fit_result["R2"],
+        "peak_frequency": fit_result["peak_frequency"],
+
+        # Fit uncertainties
+
+        "f0_std": fit_result["f0_std"],
+        "C_std": fit_result["C_std"],
+        "gamma_std": fit_result["gamma_std"],
+
+        # Converted and fitted data
+
+        "fit_frequencies": fit_result["frequencies"],
+        "displacement": fit_result["displacement"],
+        "fitted_displacement": fit_result["fitted_displacement"],
+
+        # Calibration settings
+
+        "accelerometer_sensitivity": accelerometer_sensitivity,
+        "rms": rms,
+    }
 
 def calibrateDistance(
     ctrlNormal: SR830,
